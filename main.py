@@ -9756,10 +9756,11 @@ class StartEventModal(discord.ui.Modal, title="Start Event"):
             info = _strip_mass_pings(self.event_info.value.strip())
             code = _strip_mass_pings(self.event_code.value.replace("`", "").strip())
 
+            reward_line = f"**Reward:** {EVENT_CC_EMOJI} {cc_amount} Company Coins\n" if cc_amount else ""
             embed = discord.Embed(
                 title=title,
-                description=f"**Difficulty:** {difficulty}\n\n{info}",
-                color=discord.Color.green(),
+                description=f"**Difficulty:** {difficulty}\n{reward_line}\n{info}",
+                color=discord.Color(0xFEE75C) if cc_amount else discord.Color.green(),  # yellow = Company Coins event
                 timestamp=discord.utils.utcnow(),  # Discord shows this next to the footer, e.g. "• 24/10/2026, 19:06"
             )
             # Code, then the host right beside it: `code` — @host
