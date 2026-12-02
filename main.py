@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import io
+import csv
+import random
 import re
 import ipaddress
 import json
@@ -10463,6 +10465,108 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
             await interaction.response.send_message(message, ephemeral=True)
     except discord.HTTPException:
         pass
+
+
+# ---------- /pickrandomteams ----------
+def _google_sheet_csv_url(link: str) -> str | None:
+    m = re.search(r"docs\.google\.com/spreadsheets/d/([A-Za-z0-9_-]+)", link)
+    if not m:
+        return None
+    url = f"https://docs.google.com/spreadsheets/d/{m.group(1)}/export?format=csv"
+    gid = re.search(r"[#&?]gid=(\d+)", link)
+    if gid:
+        url += f"&gid={gid.group(1)}"
+    return url
+
+
+def _norm_header(text: str) -> str:
+    return re.sub(r"[^a-z0-9 ]", "", text.lower()).strip()
+
+
+@bot.tree.command(
+    name="pickrandomteams",
+    description="(Staff) Pick random teams from a Google Form's response sheet",
+)
+@app_commands.describe(
+    google="Link to the form's linked Google Sheet (shared as 'Anyone with the link can view')",
+    quantity="How many teams to pick",
+    question="Question to look for (default: What is your team name?)",
+)
+async def pickrandomteams(
+    interaction: discord.Interaction,
+    google: str,
+    quantity: app_commands.Range[int, 1, 100],
+    question: str = "What is your team name?",
+):
+    await interaction.response.defer(ephemeral=True)
+
+    if not has_staff_role(interaction.user):
+        await interaction.followup.send("You don't have permission to use this command.", ephemeral=True)
+        return
+
+    url = _google_sheet_csv_url(google)
+    if not url:
+        await interaction.followup.send(
+            "That doesn't look like a Google Sheets link. Use the form's linked **response sheet**, "
+            "not the form itself.",
+            ephemeral=True,
+        )
+        return
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                content_type = resp.headers.get("Content-Type", "")
+                if resp.status != 200 or "csv" not in content_type:
+                    await interaction.followup.send(
+                        "Couldn't read that sheet. Make sure it's shared as "
+                        "**Anyone with the link can view**.",
+                        ephemeral=True,
+                    )
+                    return
+                text = await resp.text(encoding="utf-8")
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        await interaction.followup.send("Couldn't reach Google Sheets. Try again in a moment.", ephemeral=True)
+        return
+
+    rows = list(csv.reader(io.StringIO(text)))
+    if len(rows) < 2:
+        await interaction.followup.send("That sheet has no responses yet.", ephemeral=True)
+        return
+
+    wanted = _norm_header(question)
+    col = next((i for i, h in enumerate(rows[0]) if wanted in _norm_header(h)), None)
+    if col is None:
+        headers = ", ".join(f"`{h}`" for h in rows[0] if h)[:1500]
+        await interaction.followup.send(
+            f"Couldn't find a column matching **{question}**.\nColumns found: {headers}",
+            ephemeral=True,
+        )
+        return
+
+    seen, teams = set(), []
+    for row in rows[1:]:
+        if col < len(row):
+            name = row[col].strip()
+            if name and name.casefold() not in seen:
+                seen.add(name.casefold())
+                teams.append(name)
+
+    if not teams:
+        await interaction.followup.send("No team names found in that column.", ephemeral=True)
+        return
+
+    picked = random.sample(teams, min(quantity, len(teams)))
+    embed = discord.Embed(
+        title=f"🎲 {len(picked)} Random Team{'s' if len(picked) != 1 else ''}",
+        description="\n".join(f"**{i}.** {name}" for i, name in enumerate(picked, 1))[:4000],
+        colour=discord.Colour.blurple(),
+    )
+    footer = f"Picked from {len(teams)} unique team(s)"
+    if quantity > len(teams):
+        footer += f" (you asked for {quantity}, only {len(teams)} available)"
+    embed.set_footer(text=footer)
+    await interaction.followup.send(embed=embed)
 
 
 @bot.event
