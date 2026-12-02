@@ -9819,6 +9819,13 @@ class StartEventModal(discord.ui.Modal, title="Start Event"):
             )
             if not sent:
                 note = "\n⚠️ I couldn't post the Company Coins notice — please tell staff about this event directly."
+            else:
+                async with _events_lock:  # remember it: it's deleted together with the payout notice once the coins are added
+                    data = load_events_db()
+                    if data["active"].get(uid, {}).get("message_id") == msg.id:
+                        data["active"][uid]["cc_notice_id"] = sent.id
+                        save_events_db(data)
+                await backup_events_db_to_log_channel()
         await interaction.followup.send(f"✅ Your event is live in <#{EVENT_POST_CHANNEL_ID}>.{note}", ephemeral=True)
 
 
@@ -9868,6 +9875,7 @@ async def _end_event_for(interaction: discord.Interaction, winner_id: str | None
                 data["payouts"][str(notice.id)] = {
                     "winner_id": winner_id,
                     "amount": cc_amount,
+                    "start_notice_id": entry.get("cc_notice_id"),  # the "event started" message, deleted with this one
                     "title": entry["title"],
                     "host_id": str(interaction.user.id),
                     "paid": False,
@@ -9915,7 +9923,7 @@ class EndEventModal(discord.ui.Modal, title="End Event"):
 
 class CCPayoutView(discord.ui.View):
     """The "Coins Added" button under each Company Coins payout notice. Staff press it once the
-    coins have been sent; it DMs the winner and marks the notice as done."""
+    coins have been sent; it DMs the winner, then deletes the event's two messages in this channel."""
 
     def __init__(self):
         super().__init__(timeout=None)
@@ -9944,21 +9952,20 @@ class CCPayoutView(discord.ui.View):
 
         dm_ok = await _dm_user(payout["winner_id"], f"You have been sent **{payout['amount']}** company coins!")
 
-        done_view = CCPayoutView()
-        for child in done_view.children:
-            child.disabled = True
-        try:
-            await interaction.message.edit(
-                content=f"{interaction.message.content}\n{EVENT_TICK_EMOJI} **Coins added** by {interaction.user.mention}",
-                view=done_view,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-        except discord.HTTPException as e:
-            print(f"[ERROR] Failed to update payout message: {e}")
+        # Everything's settled — clear both bot messages for this event from the channel:
+        # the "event started" notice and this payout notice.
+        channel = interaction.message.channel
+        for message_id in (payout.get("start_notice_id"), interaction.message.id):
+            if not message_id:
+                continue
+            try:
+                await channel.get_partial_message(int(message_id)).delete()
+            except discord.HTTPException as e:
+                print(f"[ERROR] Failed to delete Company Coins message {message_id}: {e}")
 
         await interaction.followup.send(
-            "✅ Marked as added and the winner was DM'd."
-            if dm_ok else "✅ Marked as added, but I couldn't DM the winner (their DMs may be closed).",
+            "✅ Marked as added, the winner was DM'd, and both event messages were deleted."
+            if dm_ok else "✅ Marked as added and both event messages were deleted, but I couldn't DM the winner (their DMs may be closed).",
             ephemeral=True,
         )
 
