@@ -115,6 +115,7 @@ EVENT_CC_CHANNEL_ID = 1572667931702067260      # Company Coins events: a notice 
 EVENT_CC_COOLDOWN_HOURS = 24                   # Company Coins events: one per this many hours across ALL tournament staff
 EVENT_CC_MIN, EVENT_CC_MAX = 100, 500          # allowed Company Coins reward range
 EVENT_CC_EMOJI = "<:CompanyCoins:1528218837030535394>"
+EVENT_TICK_EMOJI = "✅"  # shown in the "coins pending" DM — swap for a custom tick emoji like "<:tick:123…>" if you have one
 EVENT_POST_CHANNEL_ID = 1546145947736871012    # started events are posted here
 EVENT_LOG_CHANNEL_ID = 1564276625388998657     # event JSON "database" message lives here
 EVENT_COOLDOWN_HOURS = 6                       # shared by ALL tournament staff: once anyone starts an event, nobody can start another for this many hours
@@ -9592,7 +9593,8 @@ def load_events_db() -> dict:
     data.setdefault("active", {})   # user_id -> {"message_id", "channel_id", "url", "title", "started_at", "cc_amount"}
     data.setdefault("missed", {})   # user_id -> weeks missed (no event that week). Cumulative — never resets.
     data.setdefault("week_start", None)  # iso start of the week currently being counted (see event_weekly_rollover_loop)
-    data.setdefault("history", [])  # every event ever started: {"host_id", "host_name", "title", "difficulty", "message_id", "started_at", "ended_at", "cc_amount", "winner"}
+    data.setdefault("payouts", {})  # CC channel message_id -> {"winner_id", "amount", "title", "host_id", "paid", ...}
+    data.setdefault("history", [])  # every event ever started: {"host_id", "host_name", "title", "difficulty", "message_id", "started_at", "ended_at", "cc_amount", "winner_id"}
     # Shared cooldown timers (what /resetcooldown clears). Older saves only had per-host times, so seed from those once.
     if "last_event_at" not in data:
         latest_uid, latest_iso = None, None
@@ -9688,14 +9690,24 @@ def _strip_mass_pings(text: str) -> str:
     return text.replace("@everyone", "@\u200beveryone").replace("@here", "@\u200bhere")
 
 
-async def _send_cc_notice(text: str) -> bool:
-    """Posts to the Company Coins channel (no pings). False if it couldn't be sent."""
+async def _send_cc_notice(text: str, view: discord.ui.View | None = None) -> discord.Message | None:
+    """Posts to the Company Coins channel (no pings). Returns the message, or None if it couldn't be sent."""
     try:
         channel = bot.get_channel(EVENT_CC_CHANNEL_ID) or await bot.fetch_channel(EVENT_CC_CHANNEL_ID)
-        await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
-        return True
+        return await channel.send(text, view=view, allowed_mentions=discord.AllowedMentions.none())
     except discord.HTTPException as e:
         print(f"[ERROR] Failed to post Company Coins notice: {e}")
+        return None
+
+
+async def _dm_user(user_id: int | str, text: str) -> bool:
+    """DMs a user by ID. False if they can't be reached (DMs closed, user not found…)."""
+    try:
+        user = await bot.fetch_user(int(user_id))
+        await user.send(text)
+        return True
+    except discord.HTTPException as e:
+        print(f"[ERROR] Failed to DM {user_id}: {e}")
         return False
 
 
@@ -9810,9 +9822,10 @@ class StartEventModal(discord.ui.Modal, title="Start Event"):
         await interaction.followup.send(f"✅ Your event is live in <#{EVENT_POST_CHANNEL_ID}>.{note}", ephemeral=True)
 
 
-async def _end_event_for(interaction: discord.Interaction, winner: str | None) -> None:
+async def _end_event_for(interaction: discord.Interaction, winner_id: str | None) -> None:
     """Ends the caller's own active event: deletes its message and marks it ended. For a
-    Company Coins event, `winner` (the username to pay) is sent to the Company Coins channel.
+    Company Coins event, the winner's Discord ID goes to the Company Coins channel (with a
+    "Coins Added" button) and the winner is DM'd that their coins are pending.
     The interaction must already be deferred."""
     async with _events_lock:
         data = load_events_db()
@@ -9829,38 +9842,125 @@ async def _end_event_for(interaction: discord.Interaction, winner: str | None) -
         for record in reversed(data["history"]):
             if record.get("message_id") == entry["message_id"]:
                 record["ended_at"] = discord.utils.utcnow().isoformat()
-                if winner:
-                    record["winner"] = winner
+                if winner_id:
+                    record["winner_id"] = winner_id
                 break
         save_events_db(data)
     await backup_events_db_to_log_channel()
 
     note = ""
     cc_amount = int(entry.get("cc_amount") or 0)
-    if cc_amount:
-        sent = await _send_cc_notice(
+    if cc_amount and winner_id:
+        notice = await _send_cc_notice(
             f"{EVENT_CC_EMOJI} **Company Coins event ended**\n"
             f"**Host:** {interaction.user.mention}\n"
             f"**Event:** {entry['title']}\n"
-            f"**Pay {cc_amount} Company Coins to:** `{winner or 'no winner given'}`\n"
-            f"{entry.get('url', '')}"
+            f"**Pay {cc_amount} Company Coins to:** <@{winner_id}> (`{winner_id}`)\n"
+            f"{entry.get('url', '')}",
+            view=CCPayoutView(),
         )
-        if not sent:
-            note = "\n⚠️ I couldn't post the winner in the Company Coins channel — please tell staff directly."
+        if notice is None:
+            note += "\n⚠️ I couldn't post the winner in the Company Coins channel — please tell staff directly."
+        else:
+            # Remember what this message is for, so its "Coins Added" button knows who to DM and how much.
+            async with _events_lock:
+                data = load_events_db()
+                data["payouts"][str(notice.id)] = {
+                    "winner_id": winner_id,
+                    "amount": cc_amount,
+                    "title": entry["title"],
+                    "host_id": str(interaction.user.id),
+                    "paid": False,
+                    "created_at": discord.utils.utcnow().isoformat(),
+                }
+                save_events_db(data)
+            await backup_events_db_to_log_channel()
+            dm_ok = await _dm_user(
+                winner_id,
+                f"{EVENT_TICK_EMOJI} Your coins are pending **{cc_amount}**! May take up to a week, "
+                "you'll get dmed once coins are added.",
+            )
+            if not dm_ok:
+                note += "\n⚠️ I couldn't DM the winner (their DMs may be closed) — let them know their coins are pending."
     await interaction.followup.send(f"✅ Ended **{entry['title']}** and deleted its message.{note}", ephemeral=True)
 
 
 class EndEventModal(discord.ui.Modal, title="End Event"):
-    winner = discord.ui.TextInput(
-        label="Username of the winner",
-        placeholder="Who should receive the Company Coins?",
-        max_length=100,
+    winner_id = discord.ui.TextInput(
+        label="Winner's Discord ID",
+        placeholder="e.g. 123456789012345678",
+        min_length=17,
+        max_length=20,
         required=True,
     )
 
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
-        await _end_event_for(interaction, _strip_mass_pings(self.winner.value.replace("`", "").strip()))
+        raw = self.winner_id.value.strip()
+        valid = raw.isdigit()
+        if valid:
+            try:
+                await bot.fetch_user(int(raw))
+            except discord.HTTPException:
+                valid = False
+        if not valid:
+            await interaction.followup.send(
+                "That isn't a valid Discord user ID, so your event is still live. Press **End Event** to try again "
+                "(right-click the user with Developer Mode on → Copy User ID).",
+                ephemeral=True,
+            )
+            return
+        await _end_event_for(interaction, raw)
+
+
+class CCPayoutView(discord.ui.View):
+    """The "Coins Added" button under each Company Coins payout notice. Staff press it once the
+    coins have been sent; it DMs the winner and marks the notice as done."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Coins Added", emoji="✅", style=discord.ButtonStyle.success, custom_id="event_cc_coins_added")
+    async def coins_added(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not has_staff_role(interaction.user):
+            await interaction.response.send_message("Staff only.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+
+        async with _events_lock:
+            data = load_events_db()
+            payout = data["payouts"].get(str(interaction.message.id))
+            if payout is None:
+                await interaction.followup.send("I can't find the payout record for this message.", ephemeral=True)
+                return
+            if payout.get("paid"):
+                await interaction.followup.send("This one is already marked as added.", ephemeral=True)
+                return
+            payout["paid"] = True
+            payout["paid_by"] = str(interaction.user.id)
+            payout["paid_at"] = discord.utils.utcnow().isoformat()
+            save_events_db(data)
+        await backup_events_db_to_log_channel()
+
+        dm_ok = await _dm_user(payout["winner_id"], f"You have been sent **{payout['amount']}** company coins!")
+
+        done_view = CCPayoutView()
+        for child in done_view.children:
+            child.disabled = True
+        try:
+            await interaction.message.edit(
+                content=f"{interaction.message.content}\n{EVENT_TICK_EMOJI} **Coins added** by {interaction.user.mention}",
+                view=done_view,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException as e:
+            print(f"[ERROR] Failed to update payout message: {e}")
+
+        await interaction.followup.send(
+            "✅ Marked as added and the winner was DM'd."
+            if dm_ok else "✅ Marked as added, but I couldn't DM the winner (their DMs may be closed).",
+            ephemeral=True,
+        )
 
 
 class EventPanelView(discord.ui.View):
@@ -10390,6 +10490,7 @@ async def on_ready():
     bot.add_view(TournamentSignupView())
     bot.add_view(RewardsListView())
     bot.add_view(EventPanelView())
+    bot.add_view(CCPayoutView())
     bot.add_view(GiveawayView())
     bot.add_view(PrivacyPanelView())
     bot.add_view(BugReportView())
