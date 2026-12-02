@@ -140,16 +140,24 @@ DATA_DELETE_REQUEST_CHANNEL_ID = 1544698404574072842  # "Delete My Data" request
 DATA_OPTOUT_LOG_CHANNEL_ID = 1544739792611319858  # activity-tracking opt-out JSON "database" message lives here
 DATA_OPTOUT_DB_FILE = "data_optout_data.json"
 
-# ---------- Content contest channel (TikTok/YouTube submissions only) ----------
-# One submission per person: a valid link gets reacted on and the author immediately loses
+# ---------- Content contest channel (image submissions only) ----------
+# One submission per person: a valid image post gets reacted on and the author immediately loses
 # send-message perms in the channel so they can't post a second entry. /checkcontest tallies
 # non-accept-emoji reactions on every valid entry as "votes" for a top-10 leaderboard.
 CONTEST_CHANNEL_ID = 1553132574602432622        # submissions are posted/voted on here
 CONTEST_ACCEPT_EMOJI = "<:Icon:1528174744069869578>"  # reacted onto every accepted submission
-CONTEST_LINK_RE = re.compile(
-    r"https?://(?:[\w-]+\.)?(?:tiktok\.com|youtube\.com|youtu\.be)/\S+",
-    re.IGNORECASE,
-)
+CONTEST_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".heic", ".heif")
+
+
+def _is_image_attachment(att: discord.Attachment) -> bool:
+    if att.content_type and att.content_type.lower().startswith("image/"):
+        return True
+    return att.filename.lower().endswith(CONTEST_IMAGE_EXTENSIONS)
+
+
+def contest_entry_is_valid(message: discord.Message) -> bool:
+    """A contest entry must contain at least one image and nothing but images as attachments."""
+    return bool(message.attachments) and all(_is_image_attachment(a) for a in message.attachments)
 
 # ---------- Message log (every message in these categories is mirrored to one channel) ----------
 MESSAGE_LOG_CHANNEL_ID = 1556382089958654083
@@ -4016,16 +4024,16 @@ async def before_check_scrim_expiry():
 
 # ============================================================
 # CONTENT CONTEST CHANNEL — CONTEST_CHANNEL_ID only accepts
-# TikTok/YouTube links, one submission per person, voted on via
+# images, one submission per person, voted on via
 # reactions and tallied by /checkcontest.
 # ============================================================
 
 async def handle_contest_submission(message: discord.Message) -> None:
-    """Enforces the content-contest channel. A message that doesn't contain a TikTok or
-    YouTube link is deleted outright. A message that does gets the acceptance reaction and
+    """Enforces the content-contest channel. A message that isn't an image post (no image
+    attached, or any non-image attachment) is deleted outright. A message that is gets the acceptance reaction and
     the author immediately loses send-message permission in the channel, so everyone gets
     exactly one entry."""
-    if not CONTEST_LINK_RE.search(message.content):
+    if not contest_entry_is_valid(message):
         try:
             await message.delete()
         except discord.HTTPException:
@@ -4075,7 +4083,7 @@ async def checkcontest(interaction: discord.Interaction):
     entries: list[tuple[int, discord.Message]] = []
     try:
         async for msg in channel.history(limit=None):
-            if msg.author.bot or not CONTEST_LINK_RE.search(msg.content):
+            if msg.author.bot or not contest_entry_is_valid(msg):
                 continue
             # The bot's own acceptance reaction sits on every valid entry, so its count is
             # off by one — subtract that, but still count any real votes people cast using
