@@ -109,18 +109,18 @@ SCRIM_LOG_CHANNEL_ID = 1537897056218386462  # scrims JSON "database" message liv
 REWARDS_LOG_CHANNEL_ID = 1564026480420323478  # /sendrewardslist JSON "database" message lives here
 REWARDS_RECIPIENT_ID = 1429110753683832985    # user DM'd every ID submitted through a /sendrewardslist list
 REWARDS_STICKY_DEBOUNCE_SECONDS = 5           # min gap between re-sticking a rewards list, per channel
-EVENT_PANEL_CHANNEL_ID = 1564274536344453160   # the tournament-staff event panel is posted here
-EVENT_STAFF_ROLE_ID = 1528155138337013921      # tournament staff — the only role that can use the event panel buttons
+EVENT_PANEL_CHANNEL_ID = 1564274536344453160   # the event-staff event panel is posted here
+EVENT_STAFF_ROLE_ID = 1528155138337013921      # event staff — the only role that can use the event panel buttons
 EVENT_PING_ROLE_ID = 1544471293704019988       # pinged at the top of every event post
-EVENT_REPORT_CHANNEL_ID = 1528502239197663262  # the weekly tournament-staff activity report is posted here at each weekly reset
+EVENT_REPORT_CHANNEL_ID = 1577714614563512400  # the weekly event-staff activity report is posted here at each weekly reset
 EVENT_CC_CHANNEL_ID = 1572667931702067260      # Company Coins events: a notice when one starts, and the winner's username when it ends
-EVENT_CC_COOLDOWN_HOURS = 24                   # Company Coins events: one per this many hours across ALL tournament staff
+EVENT_CC_COOLDOWN_HOURS = 24                   # Company Coins events: one per this many hours across ALL event staff
 EVENT_CC_MIN, EVENT_CC_MAX = 100, 500          # allowed Company Coins reward range
 EVENT_CC_EMOJI = "<:CompanyCoins:1528218837030535394>"
 EVENT_TICK_EMOJI = "✅"  # shown in the "coins pending" DM — swap for a custom tick emoji like "<:tick:123…>" if you have one
 EVENT_POST_CHANNEL_ID = 1546145947736871012    # started events are posted here
 EVENT_LOG_CHANNEL_ID = 1564276625388998657     # event JSON "database" message lives here
-EVENT_COOLDOWN_HOURS = 6                       # shared by ALL tournament staff: once anyone starts an event, nobody can start another for this many hours
+EVENT_COOLDOWN_HOURS = 6                       # shared by ALL event staff: once anyone starts an event, nobody can start another for this many hours
 SCRIM_CHANNEL_NAME = "🎯┃scrim"              # name given to every scrim channel
 SCRIM_DURATION_DAYS = 3                     # scrim channels auto-delete this many days after creation
 SCRIM_CHECK_INTERVAL_MINUTES = 5            # how often the expiry loop checks for scrim channels to delete
@@ -9578,13 +9578,14 @@ async def sendrewardslist(
 
 
 # ============================================================
-# Tournament-staff event panel (EVENT_PANEL_CHANNEL_ID)
+# Event-staff event panel (EVENT_PANEL_CHANNEL_ID)
 #   Start Event — form (title / difficulty / info / code) -> posts the event embed in
 #                 EVENT_POST_CHANNEL_ID. One event per EVENT_COOLDOWN_HOURS across ALL staff.
 #   End Event   — deletes the caller's own active event message (only the host can).
 # State lives in EVENTS_DB_FILE, backed up to EVENT_LOG_CHANNEL_ID.
 # ============================================================
-EVENT_PANEL_TITLE = "🛠️ Tournament Event Panel"
+EVENT_PANEL_TITLE = "🛠️ Event Staff Panel"
+_OLD_EVENT_PANEL_TITLES = ("🛠️ Tournament Event Panel",)  # so the existing panel is edited in place, not duplicated
 EVENT_HISTORY_LIMIT = 5000
 _events_lock = asyncio.Lock()
 
@@ -9671,7 +9672,7 @@ def _event_start_block_reason(data: dict, user_id: int, cc: bool = False) -> str
         ts = int(next_time.timestamp())
         who = "you" if last_uid == uid else f"<@{last_uid}>"
         return (
-            f"Only one event can be hosted every {EVENT_COOLDOWN_HOURS} hours across all tournament staff, "
+            f"Only one event can be hosted every {EVENT_COOLDOWN_HOURS} hours across all event staff, "
             f"and {who} started the last one. The next event can start <t:{ts}:R> (<t:{ts}:f>)."
         )
     if cc:
@@ -9680,7 +9681,7 @@ def _event_start_block_reason(data: dict, user_id: int, cc: bool = False) -> str
             ts = int(cc_next.timestamp())
             who = "you" if cc_uid == uid else f"<@{cc_uid}>"
             return (
-                f"Only one Company Coins event can be hosted every {EVENT_CC_COOLDOWN_HOURS} hours across all tournament staff, "
+                f"Only one Company Coins event can be hosted every {EVENT_CC_COOLDOWN_HOURS} hours across all event staff, "
                 f"and {who} started the last one. The next one can start <t:{ts}:R> (<t:{ts}:f>). "
                 "You can still host a normal event without Company Coins."
             )
@@ -9979,7 +9980,7 @@ class EventPanelView(discord.ui.View):
     @discord.ui.button(label="Start Event", emoji="▶️", style=discord.ButtonStyle.success, custom_id="event_panel_start")
     async def start_event(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not has_event_staff_role(interaction.user):
-            await interaction.response.send_message("Tournament staff only.", ephemeral=True)
+            await interaction.response.send_message("Event staff only.", ephemeral=True)
             return
         # Quick pre-check (normal-event rules) so nobody fills in the form just to be told no.
         # The Company Coins cooldown depends on the form, so it's checked again on submit.
@@ -9992,7 +9993,7 @@ class EventPanelView(discord.ui.View):
     @discord.ui.button(label="End Event", emoji="⏹️", style=discord.ButtonStyle.danger, custom_id="event_panel_end")
     async def end_event(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not has_event_staff_role(interaction.user):
-            await interaction.response.send_message("Tournament staff only.", ephemeral=True)
+            await interaction.response.send_message("Event staff only.", ephemeral=True)
             return
         entry = load_events_db()["active"].get(str(interaction.user.id))
         if entry is None:
@@ -10007,7 +10008,7 @@ class EventPanelView(discord.ui.View):
     @discord.ui.button(label="Activity", emoji="📊", style=discord.ButtonStyle.secondary, custom_id="event_panel_activity")
     async def activity(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not has_event_staff_role(interaction.user):
-            await interaction.response.send_message("Tournament staff only.", ephemeral=True)
+            await interaction.response.send_message("Event staff only.", ephemeral=True)
             return
         await interaction.response.send_message(
             embed=_build_event_activity_embed(interaction.user, load_events_db()), ephemeral=True
@@ -10048,7 +10049,7 @@ def _build_event_activity_embed(user: discord.abc.User, data: dict) -> discord.E
     if recent:
         embed.add_field(name="Recent events", value="\n".join(recent), inline=False)
 
-    embed.set_footer(text=f"One event every {EVENT_COOLDOWN_HOURS}h (Company Coins: every {EVENT_CC_COOLDOWN_HOURS}h) across all tournament staff")
+    embed.set_footer(text=f"One event every {EVENT_COOLDOWN_HOURS}h (Company Coins: every {EVENT_CC_COOLDOWN_HOURS}h) across all event staff")
     return embed
 
 
@@ -10096,7 +10097,7 @@ def _build_event_panel_embed() -> discord.Embed:
     return discord.Embed(
         title=EVENT_PANEL_TITLE,
         description=(
-            "**Tournament Staff only.** Every button answers privately.\n\n"
+            "**Event Staff only.** Every button answers privately.\n\n"
             "▶️ **Start Event** — fill the form and post your event "
             f"(one event every {EVENT_COOLDOWN_HOURS}h for all staff; Company Coins events every {EVENT_CC_COOLDOWN_HOURS}h)\n"
             "⏹️ **End Event** — end and delete the event you're hosting (only the host can end it)\n"
@@ -10109,7 +10110,7 @@ def _build_event_panel_embed() -> discord.Embed:
 async def post_event_panel_if_missing() -> None:
     channel = bot.get_channel(EVENT_PANEL_CHANNEL_ID) or await bot.fetch_channel(EVENT_PANEL_CHANNEL_ID)
     async for msg in channel.history(limit=50):
-        if msg.author.id == bot.user.id and msg.embeds and msg.embeds[0].title == EVENT_PANEL_TITLE:
+        if msg.author.id == bot.user.id and msg.embeds and msg.embeds[0].title in (EVENT_PANEL_TITLE, *_OLD_EVENT_PANEL_TITLES):
             try:  # edit in place (no delete/resend) so button/text changes show up after a redeploy
                 await msg.edit(embed=_build_event_panel_embed(), view=EventPanelView())
             except discord.HTTPException as e:
@@ -10119,9 +10120,9 @@ async def post_event_panel_if_missing() -> None:
 
 
 # ============================================================
-# Tournament-staff weekly activity: each staff member should host at least ONE event per
+# Event-staff weekly activity: each staff member should host at least ONE event per
 # week. The week boundary is the same one the weekly message leaderboard uses (Sunday
-# 23:59 UTC). At each boundary the bot counts every tournament-staff member's events that
+# 23:59 UTC). At each boundary the bot counts every event-staff member's events that
 # week, adds a permanent "missed week" to anyone with zero, posts the report in
 # EVENT_REPORT_CHANNEL_ID, and the weekly counts start again from zero. Missed weeks never reset.
 # ============================================================
@@ -10145,9 +10146,9 @@ def _build_staff_activity_messages(data: dict, staff_ids: list[str], weekly: dic
 
     ranked = sorted(staff_ids, key=lambda u: (-weekly.get(u, 0), -all_time_by_uid.get(u, 0), u))
     header = (
-        f"**Total Events From Tournament Staff {when.strftime('%d-%m-%y')}:** {sum(weekly.get(u, 0) for u in staff_ids)}\n"
+        f"**Total Events From Event Staff {when.strftime('%d-%m-%y')}:** {sum(weekly.get(u, 0) for u in staff_ids)}\n"
         f"**Total Events All Time:** {all_time}\n\n"
-        "🌟 **Tournament Staff:**"
+        "🌟 **Event Staff:**"
     )
     lines = []
     for rank, uid in enumerate(ranked, start=1):
@@ -10166,16 +10167,16 @@ def _build_staff_activity_messages(data: dict, staff_ids: list[str], weekly: dic
 
 
 @bot.tree.command(
-    name="tournamentstaffactivity",
-    description="Tournament staff event activity this week (min. 1 event/week) and missed weeks",
+    name="eventstaffactivity",
+    description="Event staff activity this week (min. 1 event/week) and missed weeks",
 )
-async def tournamentstaffactivity(interaction: discord.Interaction):
+async def eventstaffactivity(interaction: discord.Interaction):
     if not (has_event_staff_role(interaction.user) or has_staff_role(interaction.user)):
         await interaction.response.send_message("You don't have permission to use this.", ephemeral=True)
         return
     role = interaction.guild.get_role(EVENT_STAFF_ROLE_ID) if interaction.guild else None
     if role is None:
-        await interaction.response.send_message("Couldn't find the tournament staff role.", ephemeral=True)
+        await interaction.response.send_message("Couldn't find the event staff role.", ephemeral=True)
         return
 
     await interaction.response.defer(ephemeral=True)
@@ -10230,7 +10231,7 @@ async def event_weekly_rollover_loop():
             try:
                 await report_channel.send(message, allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException as e:
-                print(f"[ERROR] Failed to post weekly tournament staff report: {e}")
+                print(f"[ERROR] Failed to post weekly event staff report: {e}")
 
 
 @event_weekly_rollover_loop.before_loop
