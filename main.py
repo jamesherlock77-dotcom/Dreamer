@@ -235,6 +235,21 @@ def target_streak_role_ids(streak_days: int, phase: str) -> set[int]:
         return set()
     return {role_id for threshold, role_id in STREAK_ROLE_THRESHOLDS if streak_days >= threshold}
 
+# ---------- /progresscosmetic (cosmetic-unlock goal tracker) ----------
+PROGRESS_LOG_CHANNEL_ID = 1578056622067028088   # the progress JSON "database" message lives here
+PROGRESS_DB_FILE = "progress_cosmetic_data.json"
+PROGRESS_EVENT_CHANNEL_ID = EVENT_POST_CHANNEL_ID  # posts here count toward the "consistent events" goal
+PROGRESS_MEMBER_GOAL = 4000          # members that must be held...
+PROGRESS_MEMBER_DAYS = 14            # ...for this many days in a row (checked daily)
+PROGRESS_MESSAGES_GOAL = 1500        # real-person messages needed per week
+PROGRESS_CHATTERS_GOAL = 200         # unique chatters needed per week
+PROGRESS_STREAK_WEEKS = 4            # weeks in a row the message / chatter / event goals must hold
+PROGRESS_SAVE_INTERVAL_MINUTES = 5   # member-count sample + flush to disk/Discord interval
+PROGRESS_KEEP_WEEKS = 26             # weekly records older than this are dropped
+PROGRESS_KEEP_DAYS = 120             # daily member-count records older than this are dropped
+PROGRESS_RESPECT_OPTOUT = True       # skip users who opted out via the privacy panel
+PROGRESS_EXCLUDED_CHANNEL_IDS: set = set()  # channels to ignore (e.g. ones the other bot can't see)
+
 # Image-card rendering (ported from the old discord.js leaderboard.js design) — assets live
 # next to this file: two Orbitron weights and an optional background image. Falls back to a
 # plain dark canvas if the assets aren't present, so the command still works out of the box.
@@ -498,6 +513,7 @@ DB_CHANNEL_SPECS = {
     "MESSAGE_LEADERBOARD_LOG_CHANNEL_ID": (MESSAGE_LEADERBOARD_DB_FILE, "save_message_leaderboard_db"),
     "OVERALL_MESSAGE_LOG_CHANNEL_ID": (OVERALL_MESSAGE_DB_FILE, "save_overall_message_db"),
     "STREAK_LOG_CHANNEL_ID": (STREAK_DB_FILE, "save_streak_db"),
+    "PROGRESS_LOG_CHANNEL_ID": (PROGRESS_DB_FILE, "save_progress_db"),
     "CHANNEL_REGISTRY_CHANNEL_ID": (CHANNEL_REGISTRY_FILE, None),
 }
 
@@ -1039,6 +1055,9 @@ async def purge_user_activity_data(user_id: int) -> str:
         await backup_overall_message_to_log_channel()
 
     _message_count_cooldowns.pop(user_id, None)
+
+    if purge_user_from_progress(user_id):
+        removed.append("cosmetic-progress chatter record")
 
     if _streak_data.pop(user_id, None) is not None:
         removed.append("chat streak")
@@ -5528,6 +5547,479 @@ async def syncglobalmessages(interaction: discord.Interaction):
     )
 
 
+# ============================================================
+# /progresscosmetic — tracks the four cosmetic-unlock goals:
+#   1. 4,000+ members held for 14 days in a row (checked daily)
+#   2. 1,500+ real-person messages per week, 4 weeks in a row
+#   3. 200+ unique chatters every week
+#   4. At least one post in the Events channel every week
+# Weeks use the same Sunday 23:59 UTC boundary as the message leaderboard. Data lives in
+# PROGRESS_DB_FILE and is backed up to PROGRESS_LOG_CHANNEL_ID like every other tracker.
+# /progressbackfill rebuilds the last few weeks of message data from channel history.
+# ============================================================
+_PROGRESS_WEEK_FMT = "%Y-%m-%dT%H:%M"
+
+# "YYYY-MM-DD" (UTC) -> {"low": int, "high": int, "last": int} member counts seen that day
+_progress_member_days: dict = {}
+# week key (the week's starting boundary) -> {"messages": int, "chatters": set[int], "event_posts": int}
+_progress_weeks: dict = {}
+_progress_meta: dict = {}
+_progress_dirty: bool = False
+
+# While /progressbackfill runs, live messages go into a side store (so the scan can't double
+# count them) and are merged in when the scan finishes.
+_progress_backfill_running: bool = False
+_progress_backfill_delta: dict = {}
+_progress_backfill_scan_start: datetime | None = None
+
+
+def _progress_week_key(dt: datetime) -> str:
+    return _message_leaderboard_reset_boundary(dt).strftime(_PROGRESS_WEEK_FMT)
+
+
+def _progress_week_start(key: str) -> datetime:
+    return datetime.strptime(key, _PROGRESS_WEEK_FMT).replace(tzinfo=timezone.utc)
+
+
+def _progress_new_week() -> dict:
+    return {"messages": 0, "chatters": set(), "event_posts": 0}
+
+
+def _progress_tally(store: dict, message: discord.Message) -> None:
+    """Adds one message to `store` (a week-key -> week dict mapping). Used by both the live
+    listener and the backfill scan so they follow identical counting rules."""
+    if message.type not in (discord.MessageType.default, discord.MessageType.reply):
+        return
+    channel = message.channel
+    parent_id = getattr(channel, "parent_id", None)
+    if channel.id in PROGRESS_EXCLUDED_CHANNEL_IDS or parent_id in PROGRESS_EXCLUDED_CHANNEL_IDS:
+        return
+
+    week = store.setdefault(_progress_week_key(message.created_at), _progress_new_week())
+
+    # Events goal: any post in the events channel counts, including the bot's own event posts.
+    if channel.id == PROGRESS_EVENT_CHANNEL_ID or parent_id == PROGRESS_EVENT_CHANNEL_ID:
+        week["event_posts"] += 1
+
+    # Messages / unique chatters: real people only (bots and webhooks don't count).
+    if message.author.bot or message.webhook_id is not None:
+        return
+    if PROGRESS_RESPECT_OPTOUT and message.author.id in _data_optout_ids:
+        return
+    week["messages"] += 1
+    week["chatters"].add(message.author.id)
+
+
+def record_progress_message(message: discord.Message) -> None:
+    global _progress_dirty
+    if message.guild is None:
+        return
+    if _progress_backfill_running:
+        # Anything created before the scan began will be picked up by the scan itself.
+        if _progress_backfill_scan_start is None or message.created_at < _progress_backfill_scan_start:
+            return
+        _progress_tally(_progress_backfill_delta, message)
+    else:
+        _progress_tally(_progress_weeks, message)
+    _progress_dirty = True
+
+
+def _progress_sample_members() -> None:
+    """Records today's (UTC) member count. The lowest count seen that day is what the member
+    streak is judged on, so a dip below the goal at any sampled moment breaks that day."""
+    global _progress_dirty
+    guild = _message_leaderboard_guild()
+    if guild is None or not guild.member_count:
+        return
+    count = guild.member_count
+    day = discord.utils.utcnow().strftime("%Y-%m-%d")
+    entry = _progress_member_days.get(day)
+    if entry is None:
+        _progress_member_days[day] = {"low": count, "high": count, "last": count}
+        _progress_dirty = True
+        return
+    new_entry = {"low": min(entry["low"], count), "high": max(entry["high"], count), "last": count}
+    if new_entry != entry:
+        _progress_member_days[day] = new_entry
+        _progress_dirty = True
+
+
+def save_progress_db() -> None:
+    for key in sorted(_progress_weeks)[:-PROGRESS_KEEP_WEEKS]:
+        _progress_weeks.pop(key, None)
+    for key in sorted(_progress_member_days)[:-PROGRESS_KEEP_DAYS]:
+        _progress_member_days.pop(key, None)
+    _atomic_write_json(PROGRESS_DB_FILE, {
+        "member_days": _progress_member_days,
+        "weeks": {
+            key: {
+                "messages": week["messages"],
+                "chatters": sorted(week["chatters"]),
+                "event_posts": week["event_posts"],
+            }
+            for key, week in _progress_weeks.items()
+        },
+        "meta": _progress_meta,
+        "last_updated": discord.utils.utcnow().isoformat(),
+    })
+
+
+def load_progress_db() -> None:
+    data = _load_json_file(PROGRESS_DB_FILE) or {}
+    _progress_member_days.clear()
+    for day, entry in (data.get("member_days") or {}).items():
+        try:
+            _progress_member_days[day] = {
+                "low": int(entry["low"]), "high": int(entry["high"]), "last": int(entry["last"]),
+            }
+        except (KeyError, TypeError, ValueError):
+            continue
+    _progress_weeks.clear()
+    for key, week in (data.get("weeks") or {}).items():
+        _progress_weeks[key] = {
+            "messages": int(week.get("messages", 0)),
+            "chatters": {int(uid) for uid in week.get("chatters", [])},
+            "event_posts": int(week.get("event_posts", 0)),
+        }
+    _progress_meta.clear()
+    _progress_meta.update(data.get("meta") or {})
+
+
+async def backup_progress_db_to_log_channel():
+    try:
+        await _backup_file_to_channel(PROGRESS_LOG_CHANNEL_ID, PROGRESS_DB_FILE, PROGRESS_DB_FILE)
+    except discord.HTTPException as e:
+        print(f"Failed to back up progress db to log channel: {e}")
+    except Exception as e:  # noqa: BLE001 - never let a bad backup attempt kill the save loop
+        print(f"Unexpected error backing up progress db: {e}")
+
+
+async def restore_progress_db_from_log_channel():
+    if _load_json_file(PROGRESS_DB_FILE) is not None:
+        load_progress_db()
+        await backup_progress_db_to_log_channel()
+        return
+    try:
+        found = await _restore_file_from_channel(PROGRESS_LOG_CHANNEL_ID, PROGRESS_DB_FILE, PROGRESS_DB_FILE)
+    except discord.HTTPException as e:
+        print(f"Failed to restore progress db from log channel: {e}")
+        return
+    if found:
+        load_progress_db()
+        print("Restored cosmetic-progress data from log channel backup.")
+    else:
+        print("No cosmetic-progress backup found — starting fresh.")
+
+
+def purge_user_from_progress(user_id: int) -> bool:
+    """Removes a user's ID from the stored unique-chatter lists (for 'Delete My Data'). Message
+    totals are anonymous aggregates and are left as they are."""
+    global _progress_dirty
+    found = False
+    for store in (_progress_weeks, _progress_backfill_delta):
+        for week in store.values():
+            if user_id in week["chatters"]:
+                week["chatters"].discard(user_id)
+                found = True
+    if found:
+        _progress_dirty = True
+    return found
+
+
+@tasks.loop(minutes=PROGRESS_SAVE_INTERVAL_MINUTES)
+async def progress_tracker_loop():
+    global _progress_dirty
+    try:
+        _progress_sample_members()
+    except Exception as e:  # noqa: BLE001
+        print(f"Failed to sample member count: {e!r}")
+    if not _progress_dirty:
+        return
+    _progress_dirty = False
+    save_progress_db()
+    await backup_progress_db_to_log_channel()
+
+
+@progress_tracker_loop.before_loop
+async def before_progress_tracker_loop():
+    await bot.wait_until_ready()
+
+
+# ---------- evaluation ----------
+def _progress_member_streak(now: datetime) -> int:
+    """Consecutive days ending today whose lowest sampled member count met the goal."""
+    streak = 0
+    day = now.date()
+    while True:
+        entry = _progress_member_days.get(day.isoformat())
+        if entry is None or entry["low"] < PROGRESS_MEMBER_GOAL:
+            return streak
+        streak += 1
+        day -= timedelta(days=1)
+
+
+def _progress_week_streak(now: datetime, is_met) -> tuple[int, bool]:
+    """Consecutive qualifying weeks. The current week counts as soon as it qualifies (counts
+    only go up within a week); until then the streak is whatever the finished weeks before it
+    built. Returns (streak, current_week_met)."""
+    current = _message_leaderboard_reset_boundary(now)
+    keys = [(current - timedelta(days=7 * i)).strftime(_PROGRESS_WEEK_FMT) for i in range(PROGRESS_KEEP_WEEKS)]
+    current_met = is_met(_progress_weeks.get(keys[0]))
+    streak = 0
+    for key in keys[0 if current_met else 1:]:
+        if is_met(_progress_weeks.get(key)):
+            streak += 1
+        else:
+            break
+    return streak, current_met
+
+
+def _progress_msgs_met(week) -> bool:
+    return bool(week) and week["messages"] >= PROGRESS_MESSAGES_GOAL
+
+
+def _progress_chatters_met(week) -> bool:
+    return bool(week) and len(week["chatters"]) >= PROGRESS_CHATTERS_GOAL
+
+
+def _progress_events_met(week) -> bool:
+    return bool(week) and week["event_posts"] >= 1
+
+
+def _progress_bar(current: float, goal: float, width: int = 12) -> str:
+    filled = max(0, min(width, int(round(width * current / goal)))) if goal else 0
+    return "▰" * filled + "▱" * (width - filled)
+
+
+def _progress_build_embed(guild: discord.Guild) -> discord.Embed:
+    now = discord.utils.utcnow()
+    current_key = _progress_week_key(now)
+    current_week = _progress_weeks.get(current_key) or _progress_new_week()
+
+    member_count = guild.member_count or 0
+    member_streak = _progress_member_streak(now)
+    msg_streak, msg_now = _progress_week_streak(now, _progress_msgs_met)
+    chat_streak, chat_now = _progress_week_streak(now, _progress_chatters_met)
+    event_streak, event_now = _progress_week_streak(now, _progress_events_met)
+
+    members_done = member_streak >= PROGRESS_MEMBER_DAYS
+    msgs_done = msg_streak >= PROGRESS_STREAK_WEEKS
+    chat_done = chat_streak >= PROGRESS_STREAK_WEEKS
+    events_done = event_streak >= PROGRESS_STREAK_WEEKS
+    met = sum([members_done, msgs_done, chat_done, events_done])
+
+    def tick(done: bool) -> str:
+        return "✅" if done else "⏳"
+
+    embed = discord.Embed(
+        title="🎨 Cosmetic Progress",
+        description=f"**{met}/4 goals met**" + ("\n🎉 Every goal is met!" if met == 4 else ""),
+        colour=discord.Colour.green() if met == 4 else discord.Colour.blurple(),
+        timestamp=now,
+    )
+
+    member_line = f"Now: **{member_count:,}** / {PROGRESS_MEMBER_GOAL:,}"
+    if member_count < PROGRESS_MEMBER_GOAL:
+        member_line += f" — {PROGRESS_MEMBER_GOAL - member_count:,} short"
+    embed.add_field(
+        name=f"{tick(members_done)} {PROGRESS_MEMBER_GOAL:,}+ members for {PROGRESS_MEMBER_DAYS} days",
+        value=(
+            f"{_progress_bar(min(member_streak, PROGRESS_MEMBER_DAYS), PROGRESS_MEMBER_DAYS)} "
+            f"**{min(member_streak, PROGRESS_MEMBER_DAYS)}/{PROGRESS_MEMBER_DAYS}** days\n{member_line}"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name=f"{tick(msgs_done)} {PROGRESS_MESSAGES_GOAL:,}+ messages/week, {PROGRESS_STREAK_WEEKS} weeks in a row",
+        value=(
+            f"{_progress_bar(min(msg_streak, PROGRESS_STREAK_WEEKS), PROGRESS_STREAK_WEEKS)} "
+            f"**{min(msg_streak, PROGRESS_STREAK_WEEKS)}/{PROGRESS_STREAK_WEEKS}** weeks\n"
+            f"This week: **{current_week['messages']:,}** / {PROGRESS_MESSAGES_GOAL:,}"
+            + (" ✅" if msg_now else "")
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name=f"{tick(chat_done)} {PROGRESS_CHATTERS_GOAL}+ unique chatters every week",
+        value=(
+            f"{_progress_bar(min(chat_streak, PROGRESS_STREAK_WEEKS), PROGRESS_STREAK_WEEKS)} "
+            f"**{min(chat_streak, PROGRESS_STREAK_WEEKS)}/{PROGRESS_STREAK_WEEKS}** weeks\n"
+            f"This week: **{len(current_week['chatters']):,}** / {PROGRESS_CHATTERS_GOAL}"
+            + (" ✅" if chat_now else "")
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name=f"{tick(events_done)} Consistent events",
+        value=(
+            f"{_progress_bar(min(event_streak, PROGRESS_STREAK_WEEKS), PROGRESS_STREAK_WEEKS)} "
+            f"**{min(event_streak, PROGRESS_STREAK_WEEKS)}/{PROGRESS_STREAK_WEEKS}** weeks\n"
+            f"Events-channel posts this week: **{current_week['event_posts']}**"
+            + (" ✅" if event_now else "")
+        ),
+        inline=False,
+    )
+
+    current_start = _message_leaderboard_reset_boundary(now)
+    lines = [f"{'Week end':<13}{'Msgs':>8}{'Chat':>7}{'Evts':>6}"]
+    for i in range(PROGRESS_STREAK_WEEKS, -1, -1):
+        start = current_start - timedelta(days=7 * i)
+        key = start.strftime(_PROGRESS_WEEK_FMT)
+        label = (start + timedelta(days=7)).strftime("%d %b") + ("*" if i == 0 else "")
+        week = _progress_weeks.get(key)
+        if week is None:
+            lines.append(f"{label:<13}{'—':>8}{'—':>7}{'—':>6}")
+            continue
+        m = f"{week['messages']:,}{'✓' if _progress_msgs_met(week) else '✗'}"
+        c = f"{len(week['chatters'])}{'✓' if _progress_chatters_met(week) else '✗'}"
+        e = f"{week['event_posts']}{'✓' if _progress_events_met(week) else '✗'}"
+        lines.append(f"{label:<13}{m:>8}{c:>7}{e:>6}")
+    embed.add_field(
+        name="Week by week (* = in progress)",
+        value="```\n" + "\n".join(lines) + "\n```",
+        inline=False,
+    )
+
+    footer = []
+    if _progress_member_days:
+        footer.append(f"Member tracking since {min(_progress_member_days)}")
+    backfill = _progress_meta.get("backfill")
+    if backfill:
+        footer.append(f"Messages backfilled {backfill.get('at', '')[:10]} ({backfill.get('weeks', '?')}w)")
+    else:
+        footer.append("No message backfill yet — run /progressbackfill")
+    embed.set_footer(text=" · ".join(footer))
+    return embed
+
+
+@bot.tree.command(
+    name="progresscosmetic",
+    description="(Staff) Show progress toward the cosmetic goals: members, messages, chatters and events",
+)
+async def progresscosmetic(interaction: discord.Interaction):
+    if not isinstance(interaction.user, discord.Member) or not has_staff_role(interaction.user):
+        await interaction.response.send_message("You don't have permission to use this command.", ephemeral=True)
+        return
+    if interaction.guild is None:
+        await interaction.response.send_message("This command can only be used in a server.", ephemeral=True)
+        return
+    _progress_sample_members()  # make sure today's member count reflects right now
+    await interaction.response.send_message(embed=_progress_build_embed(interaction.guild))
+
+
+@bot.tree.command(
+    name="progressbackfill",
+    description="(Staff) Rebuild the last few weeks of /progresscosmetic message data from server history",
+)
+@app_commands.describe(weeks="How many weeks back to rebuild, including the current one (1-8, default 4)")
+async def progressbackfill(interaction: discord.Interaction, weeks: app_commands.Range[int, 1, 8] = 4):
+    global _progress_backfill_running, _progress_backfill_delta, _progress_backfill_scan_start, _progress_dirty
+
+    if not isinstance(interaction.user, discord.Member) or not has_staff_role(interaction.user):
+        await interaction.response.send_message("You don't have permission to use this command.", ephemeral=True)
+        return
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message("This command can only be used in a server.", ephemeral=True)
+        return
+    if _progress_backfill_running:
+        await interaction.response.send_message("A backfill is already running.", ephemeral=True)
+        return
+
+    await interaction.response.defer()
+
+    channels_to_scan: list = list(guild.text_channels)
+    for text_channel in guild.text_channels:
+        channels_to_scan.extend(text_channel.threads)
+        try:
+            async for thread in text_channel.archived_threads(limit=None):
+                channels_to_scan.append(thread)
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+    for forum in getattr(guild, "forums", []):
+        channels_to_scan.extend(forum.threads)
+        try:
+            async for thread in forum.archived_threads(limit=None):
+                channels_to_scan.append(thread)
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+
+    now = discord.utils.utcnow()
+    current_boundary = _message_leaderboard_reset_boundary(now)
+    cutoff = current_boundary - timedelta(days=7 * (weeks - 1))
+    total_channels = len(channels_to_scan)
+
+    await interaction.followup.send(
+        f"Rebuilding the last {weeks} week(s) of message data across {total_channels} channel(s)/thread(s) — progress below."
+    )
+    progress_msg = await interaction.channel.send(f"Scanning 0/{total_channels} channel(s)...")
+
+    scanned = skipped = total_messages = 0
+    scan_store: dict = {}
+    _progress_backfill_delta = {}
+    _progress_backfill_running = True
+    _progress_backfill_scan_start = discord.utils.utcnow()
+    try:
+        for index, channel in enumerate(channels_to_scan, 1):
+            last_id = getattr(channel, "last_message_id", None)
+            if last_id and discord.utils.snowflake_time(last_id) < cutoff:
+                scanned += 1  # nothing in this channel is recent enough to matter
+            else:
+                try:
+                    async for message in channel.history(
+                        limit=None, after=cutoff, before=_progress_backfill_scan_start, oldest_first=True
+                    ):
+                        _progress_tally(scan_store, message)
+                        total_messages += 1
+                    scanned += 1
+                except (discord.Forbidden, discord.HTTPException):
+                    skipped += 1
+                except Exception as e:  # noqa: BLE001
+                    print(f"progressbackfill: error scanning channel {getattr(channel, 'id', '?')}: {e!r}")
+                    skipped += 1
+
+            if index % 5 == 0 or index == total_channels:
+                try:
+                    await progress_msg.edit(
+                        content=f"Scanning {index}/{total_channels} channel(s)... {total_messages:,} messages read so far."
+                    )
+                except Exception as e:  # noqa: BLE001
+                    print(f"progressbackfill: progress edit failed: {e!r}")
+
+        # No awaits from here to the end of the merge, so no live message can slip in between.
+        for i in range(weeks):
+            key = (current_boundary - timedelta(days=7 * i)).strftime(_PROGRESS_WEEK_FMT)
+            base = scan_store.get(key) or _progress_new_week()
+            extra = _progress_backfill_delta.get(key) or _progress_new_week()
+            _progress_weeks[key] = {
+                "messages": base["messages"] + extra["messages"],
+                "chatters": base["chatters"] | extra["chatters"],
+                "event_posts": base["event_posts"] + extra["event_posts"],
+            }
+        _progress_meta["backfill"] = {
+            "at": discord.utils.utcnow().isoformat(),
+            "weeks": weeks,
+            "channels_scanned": scanned,
+            "channels_skipped": skipped,
+        }
+    finally:
+        _progress_backfill_running = False
+        _progress_backfill_delta = {}
+        _progress_backfill_scan_start = None
+
+    _progress_dirty = False
+    save_progress_db()
+    await backup_progress_db_to_log_channel()
+
+    await progress_msg.edit(
+        content=(
+            f"✅ Backfill complete for the last {weeks} week(s).\n"
+            f"Scanned {scanned} channel(s)/thread(s) ({skipped} skipped due to missing access).\n"
+            f"Run /progresscosmetic to see the results."
+        )
+    )
+
+
 # ---------- /activitychart: full server activity/analytics report ----------
 _ACTIVITYCHART_TEAM_COMMANDS = {
     "createteam", "teammembers", "invite", "requestteam", "startscrim", "leaveteam",
@@ -7730,6 +8222,11 @@ async def on_message(message: discord.Message):
     # into the message logs below (that would just re-publish it).
     if await check_doxxing(message):
         return
+
+    try:
+        record_progress_message(message)
+    except Exception as e:  # noqa: BLE001 - tracking must never break message handling
+        print(f"Failed to record progress message: {e!r}")
 
     # Mirror every message in the logged categories. Placed first because several branches
     # below return early (contest channel, .membercount, @everyone filter).
@@ -10787,6 +11284,7 @@ async def on_ready():
     await restore_overall_message_from_log_channel()
     await restore_optout_db_from_log_channel()
     await restore_streak_db_from_log_channel()
+    await restore_progress_db_from_log_channel()
     load_command_usage_into_memory()
     try:
         await ensure_db_channels()
@@ -10860,6 +11358,8 @@ async def on_ready():
         streak_check_loop.start()
     if not command_usage_save_loop.is_running():
         command_usage_save_loop.start()
+    if not progress_tracker_loop.is_running():
+        progress_tracker_loop.start()
     print(f"Logged in as {bot.user} (id: {bot.user.id})")
     print("Slash commands synced.")
 
