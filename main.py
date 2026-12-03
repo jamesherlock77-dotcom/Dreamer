@@ -249,6 +249,7 @@ PROGRESS_KEEP_WEEKS = 26             # weekly records older than this are droppe
 PROGRESS_KEEP_DAYS = 120             # daily member-count records older than this are dropped
 PROGRESS_RESPECT_OPTOUT = True       # skip users who opted out via the privacy panel
 PROGRESS_EXCLUDED_CHANNEL_IDS: set = set()  # channels to ignore (e.g. ones the other bot can't see)
+PROGRESS_MESSAGE_CHANNEL_ID = MESSAGE_LEADERBOARD_TRACKED_CHANNEL_ID  # the ONLY channel whose messages count toward the weekly message / unique-chatter goals
 
 # Image-card rendering (ported from the old discord.js leaderboard.js design) — assets live
 # next to this file: two Orbitron weights and an optional background image. Falls back to a
@@ -5601,7 +5602,11 @@ def _progress_tally(store: dict, message: discord.Message) -> None:
     if channel.id == PROGRESS_EVENT_CHANNEL_ID or parent_id == PROGRESS_EVENT_CHANNEL_ID:
         week["event_posts"] += 1
 
-    # Messages / unique chatters: real people only (bots and webhooks don't count).
+    # Messages / unique chatters: only the designated chat channel counts.
+    if channel.id != PROGRESS_MESSAGE_CHANNEL_ID:
+        return
+
+    # Real people only (bots and webhooks don't count).
     if message.author.bot or message.webhook_id is not None:
         return
     if PROGRESS_RESPECT_OPTOUT and message.author.id in _data_optout_ids:
@@ -5928,21 +5933,21 @@ async def progressbackfill(interaction: discord.Interaction, weeks: app_commands
 
     await interaction.response.defer()
 
-    channels_to_scan: list = list(guild.text_channels)
-    for text_channel in guild.text_channels:
-        channels_to_scan.extend(text_channel.threads)
-        try:
-            async for thread in text_channel.archived_threads(limit=None):
-                channels_to_scan.append(thread)
-        except (discord.Forbidden, discord.HTTPException):
-            pass
-    for forum in getattr(guild, "forums", []):
-        channels_to_scan.extend(forum.threads)
-        try:
-            async for thread in forum.archived_threads(limit=None):
-                channels_to_scan.append(thread)
-        except (discord.Forbidden, discord.HTTPException):
-            pass
+    # Only the chat channel (messages / chatters) and the events channel (event posts,
+    # including any threads under it) can contribute, so there's no need to scan the rest.
+    channels_to_scan: list = []
+    for cid in {PROGRESS_MESSAGE_CHANNEL_ID, PROGRESS_EVENT_CHANNEL_ID}:
+        ch = guild.get_channel(cid)
+        if ch is None:
+            continue
+        channels_to_scan.append(ch)
+        if cid == PROGRESS_EVENT_CHANNEL_ID:
+            channels_to_scan.extend(getattr(ch, "threads", []))
+            try:
+                async for thread in ch.archived_threads(limit=None):
+                    channels_to_scan.append(thread)
+            except (discord.Forbidden, discord.HTTPException, AttributeError):
+                pass
 
     now = discord.utils.utcnow()
     current_boundary = _message_leaderboard_reset_boundary(now)
