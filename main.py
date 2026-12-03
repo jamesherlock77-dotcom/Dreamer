@@ -10493,16 +10493,31 @@ except Exception:  # noqa: BLE001 - no tz database on the host: fall back to UTC
 ADVENT_LAST_DAY = 24
 ADVENT_ALLOW_CATCHUP = False   # True = a missed day can still be opened later (oldest unopened door first)
 ADVENT_COLOUR = 0xC0392B
+ADVENT_UNLIMITED_USER_IDS = {1429110753683832985}   # these users can open as many doors as they like, any time
 ADVENT_STAFF_CHANNEL_ID = 1528007337699311743   # where staff are told what prize to hand out
 
 # >>> EDIT THESE: the random prize pool (placeholders). Higher "weight" = comes up more often.
 # Add "role_id": 123456789012345678 to any prize to have the bot give that role automatically.
 ADVENT_PRIZES: list[dict] = [
-    {"label": "📣 A staff shoutout", "weight": 4},
     {"label": "🎮 Pick the game for the next community event", "weight": 3},
     {"label": "🎨 Custom role colour for a week", "weight": 3},
     {"label": "🏷️ Custom role name for a week", "weight": 2},
     {"label": "🎟️ An extra entry in the next giveaway", "weight": 3},
+    {"label": "🎟️🎟️ Two extra entries in the next giveaway", "weight": 1},
+    {"label": "🎄 An exclusive festive role until the new year", "weight": 3},
+    {"label": "🗳️ Your vote counts double in the next community poll", "weight": 3},
+    {"label": "🏆 Choose the theme of the next event", "weight": 2},
+    {"label": "✏️ Name the next community event", "weight": 2},
+    {"label": "😎 A festive nickname of your choice for 24 hours", "weight": 3},
+    {"label": "❓ Your own question used as the Question of the Day", "weight": 3},
+    {"label": "⚡ Your next suggestion or bug report is reviewed first", "weight": 2},
+    {"label": "👀 A sneak peek of the next event before it's announced", "weight": 2},
+    {"label": "💬 Ask staff anything and get an honest answer", "weight": 2},
+    {"label": "🎭 Dare a staff member to a harmless challenge in the next event", "weight": 1},
+    {"label": "👑 The 'Advent Champion' role for the rest of December", "weight": 1},
+    {"label": "🥇 First pick of a slot in the next scrim or tournament sign-up", "weight": 2},
+    {"label": "🧠 Pick the category for the next event round", "weight": 2},
+    {"label": "🎤 Choose which staff member hosts the next event", "weight": 2},
     {"label": "🌟 Mystery prize from staff", "weight": 1},
 ]
 
@@ -10540,20 +10555,20 @@ async def _advent_tell_staff(text: str) -> bool:
         return False
 
 
-async def _advent_deliver(interaction: discord.Interaction, day: int, prize: dict) -> str:
+async def _advent_deliver(interaction: discord.Interaction, door: str, prize: dict) -> str:
     """Hands out the prize. Returns an extra note for the player (empty when all went smoothly)."""
     user = interaction.user
     if prize.get("role_id"):
         role = interaction.guild.get_role(int(prize["role_id"])) if interaction.guild else None
         if role is not None:
             try:
-                await user.add_roles(role, reason=f"Advent Calendar day {day}")
+                await user.add_roles(role, reason=f"Advent Calendar {door}")
                 return f"\nThe {role.mention} role has been added to you."
             except discord.HTTPException:
                 pass  # fall through and ask staff to do it
 
     sent = await _advent_tell_staff(
-        f"🎁 **Advent Calendar — Day {day}**\n**Give {user.mention} (`{user.id}`):** {prize['label']}"
+        f"🎁 **Advent Calendar — {door}**\n**Give {user.mention} (`{user.id}`):** {prize['label']}"
     )
     if sent:
         return "\nStaff have been told and will get your prize to you."
@@ -10567,6 +10582,14 @@ class AdventCalendarView(discord.ui.View):
     @discord.ui.button(label="Open Today's Door", emoji="🎁", style=discord.ButtonStyle.danger, custom_id="advent_open")
     async def open_door(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
+        if interaction.user.id in ADVENT_UNLIMITED_USER_IDS:
+            prize = _advent_pick_prize()
+            note = await _advent_deliver(interaction, "Bonus door", prize)
+            await interaction.followup.send(
+                embed=_advent_embed("🎁 Bonus door opened!", f"You got **{prize['label']}**!{note}"),
+                ephemeral=True,
+            )
+            return
         now = datetime.now(ADVENT_TZ)
         state, today = _advent_status(now)
         if state == "before":
@@ -10596,7 +10619,7 @@ class AdventCalendarView(discord.ui.View):
             save_events_db(data)
         await backup_events_db_to_log_channel()
 
-        note = await _advent_deliver(interaction, day, prize)
+        note = await _advent_deliver(interaction, f"Day {day}", prize)
         await interaction.followup.send(
             embed=_advent_embed(f"🎁 Door {day} opened!", f"You got **{prize['label']}**!{note}"),
             ephemeral=True,
