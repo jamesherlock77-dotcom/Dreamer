@@ -12,6 +12,7 @@ import asyncio
 import time
 from datetime import timedelta, datetime, timezone
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 import aiohttp
 import emoji as emoji_lib
@@ -10477,6 +10478,173 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
         pass
 
 
+# ============================================================
+# ADVENT CALENDAR — one "Open Today's Door" button; each door gives a random prize from
+# ADVENT_PRIZES (1-24 Dec, one door per person per day). Claims live in the events database
+# (events_data.json, already backed up to EVENT_LOG_CHANNEL_ID). A prize with a "role_id" is
+# given automatically; every other prize is announced to staff in ADVENT_STAFF_CHANNEL_ID so
+# they can hand it out. Post the calendar in any channel with /postadventcalendar (staff).
+# ============================================================
+try:
+    ADVENT_TZ = ZoneInfo("Europe/London")   # doors open at midnight UK time
+except Exception:  # noqa: BLE001 - no tz database on the host: fall back to UTC
+    ADVENT_TZ = timezone.utc
+
+ADVENT_LAST_DAY = 24
+ADVENT_ALLOW_CATCHUP = False   # True = a missed day can still be opened later (oldest unopened door first)
+ADVENT_COLOUR = 0xC0392B
+ADVENT_STAFF_CHANNEL_ID = 1528007337699311743   # where staff are told what prize to hand out
+
+# >>> EDIT THESE: the random prize pool (placeholders). Higher "weight" = comes up more often.
+# Add "role_id": 123456789012345678 to any prize to have the bot give that role automatically.
+ADVENT_PRIZES: list[dict] = [
+    {"label": "📣 A staff shoutout", "weight": 4},
+    {"label": "🎮 Pick the game for the next community event", "weight": 3},
+    {"label": "🎨 Custom role colour for a week", "weight": 3},
+    {"label": "🏷️ Custom role name for a week", "weight": 2},
+    {"label": "🎟️ An extra entry in the next giveaway", "weight": 3},
+    {"label": "🌟 Mystery prize from staff", "weight": 1},
+]
+
+
+def _advent_status(now: datetime) -> tuple[str, int | None]:
+    """("open", day) while a door is available, ("before", None) before 1 Dec, ("after", None) after the 24th."""
+    if now.month == 12 and now.day <= ADVENT_LAST_DAY:
+        return "open", now.day
+    if now.month == 12:
+        return "after", None
+    return "before", None
+
+
+def _advent_claims(data: dict, year: int, user_id: int | str) -> dict:
+    """The {day: {"at", "prize"}} doors this user has opened this year (created on demand)."""
+    advent = data.setdefault("advent", {})
+    return advent.setdefault("claims", {}).setdefault(str(year), {}).setdefault(str(user_id), {})
+
+
+def _advent_embed(title: str, description: str) -> discord.Embed:
+    return discord.Embed(title=title, description=description, colour=discord.Colour(ADVENT_COLOUR))
+
+
+def _advent_pick_prize() -> dict:
+    return random.choices(ADVENT_PRIZES, weights=[max(int(p.get("weight", 1)), 0) or 1 for p in ADVENT_PRIZES], k=1)[0]
+
+
+async def _advent_tell_staff(text: str) -> bool:
+    try:
+        channel = bot.get_channel(ADVENT_STAFF_CHANNEL_ID) or await bot.fetch_channel(ADVENT_STAFF_CHANNEL_ID)
+        await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+        return True
+    except discord.HTTPException as e:
+        print(f"[ERROR] Failed to post Advent Calendar notice: {e}")
+        return False
+
+
+async def _advent_deliver(interaction: discord.Interaction, day: int, prize: dict) -> str:
+    """Hands out the prize. Returns an extra note for the player (empty when all went smoothly)."""
+    user = interaction.user
+    if prize.get("role_id"):
+        role = interaction.guild.get_role(int(prize["role_id"])) if interaction.guild else None
+        if role is not None:
+            try:
+                await user.add_roles(role, reason=f"Advent Calendar day {day}")
+                return f"\nThe {role.mention} role has been added to you."
+            except discord.HTTPException:
+                pass  # fall through and ask staff to do it
+
+    sent = await _advent_tell_staff(
+        f"🎁 **Advent Calendar — Day {day}**\n**Give {user.mention} (`{user.id}`):** {prize['label']}"
+    )
+    if sent:
+        return "\nStaff have been told and will get your prize to you."
+    return "\n⚠️ I couldn't notify staff — please message a staff member to claim your prize."
+
+
+class AdventCalendarView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Open Today's Door", emoji="🎁", style=discord.ButtonStyle.danger, custom_id="advent_open")
+    async def open_door(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
+        now = datetime.now(ADVENT_TZ)
+        state, today = _advent_status(now)
+        if state == "before":
+            await interaction.followup.send(embed=_advent_embed("🎄 Not yet!", "The calendar opens on **1 December**."), ephemeral=True)
+            return
+        if state == "after":
+            await interaction.followup.send(embed=_advent_embed("🎄 That's a wrap!", "All 24 doors have been opened — Merry Christmas!"), ephemeral=True)
+            return
+
+        prize = _advent_pick_prize()
+        async with _events_lock:
+            data = load_events_db()
+            claims = _advent_claims(data, now.year, interaction.user.id)
+            if ADVENT_ALLOW_CATCHUP:
+                day = next((d for d in range(1, today + 1) if str(d) not in claims), None)
+            else:
+                day = None if str(today) in claims else today
+            if day is None:
+                tomorrow = today + 1
+                msg = (
+                    f"You've already opened today's door. Come back tomorrow for door **{tomorrow}**!"
+                    if tomorrow <= ADVENT_LAST_DAY else "You've opened every door — Merry Christmas! 🎅"
+                )
+                await interaction.followup.send(embed=_advent_embed("🎁 Already opened", msg), ephemeral=True)
+                return
+            claims[str(day)] = {"at": discord.utils.utcnow().isoformat(), "prize": prize["label"]}
+            save_events_db(data)
+        await backup_events_db_to_log_channel()
+
+        note = await _advent_deliver(interaction, day, prize)
+        await interaction.followup.send(
+            embed=_advent_embed(f"🎁 Door {day} opened!", f"You got **{prize['label']}**!{note}"),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="My Calendar", emoji="📅", style=discord.ButtonStyle.secondary, custom_id="advent_calendar")
+    async def my_calendar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        now = datetime.now(ADVENT_TZ)
+        state, today = _advent_status(now)
+        async with _events_lock:
+            claims = dict(_advent_claims(load_events_db(), now.year, interaction.user.id))
+        cells = []
+        for day in range(1, ADVENT_LAST_DAY + 1):
+            if str(day) in claims:
+                icon = "✅"
+            elif state == "after" or (state == "open" and day < today):
+                icon = "❌"
+            elif state == "open" and day == today:
+                icon = "🎁"
+            else:
+                icon = "🔒"
+            cells.append(f"{icon}`{day:>2}`")
+        rows = ["  ".join(cells[i:i + 6]) for i in range(0, len(cells), 6)]
+        won = "\n".join(f"**Door {d}:** {c.get('prize', '—')}" for d, c in sorted(claims.items(), key=lambda kv: int(kv[0])) if isinstance(c, dict))
+        description = "\n".join(rows) + "\n\n✅ opened · 🎁 today · 🔒 not yet · ❌ missed"
+        if won:
+            description += "\n\n" + won
+        await interaction.response.send_message(
+            embed=_advent_embed(f"📅 Your Advent Calendar — {len(claims)}/{ADVENT_LAST_DAY} opened", description[:4000]),
+            ephemeral=True,
+        )
+
+
+@bot.tree.command(name="postadventcalendar", description="(Staff) Post the advent calendar in this channel")
+async def postadventcalendar(interaction: discord.Interaction):
+    if not has_staff_role(interaction.user):
+        await interaction.response.send_message("You don't have permission to use this command.", ephemeral=True)
+        return
+    embed = _advent_embed(
+        "🎄 Advent Calendar",
+        "Press the button **once a day** from **1 to 24 December** to open that day's door — "
+        "every door hides a random prize!\n\n"
+        "Doors open at midnight UK time.",
+    )
+    await interaction.channel.send(embed=embed, view=AdventCalendarView())
+    await interaction.response.send_message("✅ Advent calendar posted.", ephemeral=True)
+
+
 # ---------- /pickrandomteams ----------
 def _google_sheet_csv_url(link: str) -> str | None:
     m = re.search(r"docs\.google\.com/spreadsheets/d/([A-Za-z0-9_-]+)", link)
@@ -10612,6 +10780,7 @@ async def on_ready():
     bot.add_view(RewardsListView())
     bot.add_view(EventPanelView())
     bot.add_view(CCPayoutView())
+    bot.add_view(AdventCalendarView())
     bot.add_view(GiveawayView())
     bot.add_view(PrivacyPanelView())
     bot.add_view(BugReportView())
